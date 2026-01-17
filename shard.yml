@@ -1,0 +1,14 @@
+name: hpack
+version: 0.1.0
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+crystal: ">= 1.0.0"
+
+license: MIT
+
+description: |
+  HPACK (Header Compression for HTTP/2) encoder and decoder with complete Huffman support
+  Implements RFC 7541: https://tools.ietf.org/html/rfc7541
+  Huffman module is reusable by QPACK (HTTP/3) implementations
