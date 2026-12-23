@@ -111,11 +111,12 @@ module Hpack
     end
 
     private def ascii_downcase(str : String) : String
-      str.each_byte do |b|
-        return str.downcase if b >= 'A'.ord && b <= 'Z'.ord
+      str.each_byte do |byte|
+        return str.downcase if byte >= 'A'.ord && byte <= 'Z'.ord
       end
       str
     end
+
     # Queues a Dynamic Table Size Update instruction to be emitted at the start of the next `#encode` call
     # per RFC 7541 Section 4.2.
     def update_max_table_size(size : Int32) : Nil

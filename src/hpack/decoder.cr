@@ -97,7 +97,7 @@ module Hpack
 
     # Decode HPACK-encoded header block, yielding each `(name, value)` pair in order.
     # Preserves duplicate header names (such as `set-cookie` or `cookie`).
-    def decode(data : Bytes, &block : String, String ->) : Nil
+    def decode(data : Bytes, & : String, String ->) : Nil
       io = IO::Memory.new(data, writable: false)
       seen_header_field = false
 
