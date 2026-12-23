@@ -196,9 +196,11 @@ describe Hpack::Encoder do
       # Reduce table size to nearly zero
       encoder.update_max_table_size(10)
 
-      # Encode same header again - should not use index (evicted)
+      # Encode same header again - emits dynamic table size update (0x2a) then literal with indexing (0x40)
       encoded3 = encoder.encode(headers1)
-      (encoded3[0] & 0xC0).should eq(0x40) # Literal with indexing
+      encoded3[0].should eq(0x2a_u8)       # Dynamic table size update to 10
+      (encoded3[1] & 0xC0).should eq(0x40) # Literal with indexing
+      decoder.decode(encoded3).should eq(headers1)
     end
 
     it "can increase table size" do
@@ -225,9 +227,10 @@ describe Hpack::Encoder do
       # Update to zero (clears table)
       encoder.update_max_table_size(0)
 
-      # Encode same header - should not use dynamic table
+      # Encode same header - emits dynamic table size update to 0 (0x20) then literal with indexing (0x40)
       encoded = encoder.encode({"test" => "value"})
-      (encoded[0] & 0xC0).should eq(0x40) # Literal with indexing
+      encoded[0].should eq(0x20_u8)       # Dynamic table size update to 0
+      (encoded[1] & 0xC0).should eq(0x40) # Literal with indexing
     end
 
     it "produces decodable size updates" do

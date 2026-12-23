@@ -1,312 +1,432 @@
 require "io"
+require "./error"
 
 module Hpack
-  # Huffman encoding/decoding for HPACK (RFC 7541 Appendix B)
-  # This implementation can be reused by QPACK as they share the same Huffman table
+  # RFC 7541 Appendix B Huffman coding for HPACK and QPACK.
+  # Uses a flat transition table for fast, zero-init, thread-safe decoding
+  # and a 64-bit bit accumulator for single-pass encoding.
   module Huffman
-    # Huffman codes from RFC 7541 Appendix B
-    # Each entry represents the Huffman code for the corresponding byte value (0-255)
-    CODES = UInt32.static_array(
-      0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
-      0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec,
-      0xfffffed, 0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3,
-      0xffffff4, 0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb,
-      0x14, 0x3f8, 0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa, 0x3fa, 0x3fb, 0xf9, 0x7fb,
-      0xfa, 0x16, 0x17, 0x18, 0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
-      0x5c, 0xfb, 0x7ffc, 0x20, 0xffb, 0x3fc, 0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61,
-      0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f,
-      0x70, 0x71, 0x72, 0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0, 0x1ffc, 0x3ffc, 0x22, 0x7ffd,
-      0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26, 0x27, 0x6, 0x74, 0x75, 0x28, 0x29, 0x2a,
-      0x7, 0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7ffe,
-      0x7fc, 0x3ffd, 0x1ffd, 0xffffffc, 0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4,
-      0x3fffd5, 0x7fffd9, 0x3fffd6, 0x7fffda, 0x7fffdb, 0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb,
-      0x7fffdf, 0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3,
-      0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef, 0x3fffda,
-      0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde, 0x7fffea, 0x3fffdd,
-      0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec, 0x1fffe0, 0x1fffe1, 0x3fffe0,
-      0x1fffe2, 0x7fffed, 0x3fffe1, 0x7fffee, 0x7fffef, 0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4,
-      0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1, 0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7,
-      0x7ffff2, 0x3fffe8, 0x1ffffec, 0x3ffffe2, 0x3ffffe3, 0x3ffffe4, 0x7ffffde, 0x7ffffdf, 0x3ffffe5,
-      0xfffff1, 0x1ffffed, 0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7, 0x7ffffe2,
-      0xfffff2, 0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3, 0x7ffffe4, 0x7ffffe5,
-      0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3, 0x3fffea,
-      0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4, 0x3ffffeb, 0x7ffffe6,
-      0x3ffffec, 0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea, 0x7ffffeb, 0xffffffe, 0x7ffffec,
-      0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee
-    )
-
-    # Bit lengths for each Huffman code
-    CODE_LENGTHS = UInt8.static_array(
-      13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
-      28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
-      6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
-      5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
-      13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-      7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
-      15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
-      6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
-      20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
-      24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
-      22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
-      21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
-      26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
-      19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
-      20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
-      26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26
-    )
-
-    # EOS (End of String) symbol code and length
-    EOS_CODE   = 0x3fffffff_u32
-    EOS_LENGTH =          30_u8
-
-    # Decode tree node for efficient Huffman decoding
-    private class Node
-      property children : Hash(Int32, Node)?
-      property value : UInt16?
-
-      def initialize(@value : UInt16? = nil)
-        @children = nil
-      end
-
-      def add_child(bit : Int32) : Node
-        children = (@children ||= {} of Int32 => Node)
-        children[bit] ||= Node.new
-      end
-
-      def get_child(bit : Int32) : Node?
-        @children.try &.[bit]?
-      end
-
-      def leaf? : Bool
-        @value != nil
-      end
-
-      def eos? : Bool
-        @value == 256_u16
-      end
+    # Returns the Huffman-encoded byte length of `string`.
+    def self.encoded_size(string : String) : Int32
+      bit_size = 0_i64
+      string.each_byte { |chr| bit_size += HUFFMAN_LENGTHS.unsafe_fetch(chr) }
+      ((bit_size + 7) // 8).to_i32
     end
 
-    # Build the decode tree (cached)
-    @@decode_tree : Node?
-
-    private def self.build_decode_tree : Node
-      if tree = @@decode_tree
-        return tree
-      end
-
-      root = Node.new
-
-      # Add all 256 byte codes
-      256.times do |i|
-        code = CODES[i]
-        length = CODE_LENGTHS[i]
-
-        node = root
-        (length - 1).downto(0) do |bit_pos|
-          bit = ((code >> bit_pos) & 1).to_i
-          node = node.add_child(bit)
-        end
-        node.value = i.to_u16
-      end
-
-      # Add EOS symbol (256) - RFC 7541 Section 5.2
-      # EOS in encoded data is an error, but we need it in the tree for padding validation
-      node = root
-      (EOS_LENGTH - 1).downto(0) do |bit_pos|
-        bit = ((EOS_CODE >> bit_pos) & 1).to_i
-        node = node.add_child(bit)
-      end
-      node.value = 256_u16 # Mark as EOS
-
-      @@decode_tree = root
-      root
+    # Alias for compatibility.
+    def self.encoded_bytesize(string : String) : Int32
+      encoded_size(string)
     end
 
-    # Encode a string using Huffman encoding
-    #
-    # ```
-    # encoded = Hpack::Huffman.encode("hello")
-    # ```
-    def self.encode(str : String) : Bytes
-      return Bytes.empty if str.empty?
+    # Returns true if Huffman encoding produces strictly fewer bytes than raw bytes.
+    def self.should_encode?(string : String) : Bool
+      return false if string.empty?
+      encoded_size(string) < string.bytesize
+    end
 
-      # Calculate the required size in bits
-      total_bits = 0
-      str.each_byte do |byte|
-        total_bits += CODE_LENGTHS[byte]
-      end
+    # Huffman-encode `string` into a newly allocated `Bytes`.
+    def self.encode(string : String) : Bytes
+      return Bytes.empty if string.empty?
+      io = IO::Memory.new(encoded_size(string))
+      encode(string, io)
+      io.to_slice
+    end
 
-      # Calculate size in bytes (rounded up)
-      byte_count = (total_bits + 7) // 8
+    # Huffman-encode `string` directly into `io` without intermediate allocations.
+    def self.encode(string : String, io : IO) : Nil
+      return if string.empty?
 
-      # Allocate output buffer
-      output = Bytes.new(byte_count)
+      buffer = 0_u64
+      pending = 0
 
-      current_byte = 0_u8
-      bits_in_current_byte = 0
+      string.each_byte do |chr|
+        len = HUFFMAN_LENGTHS.unsafe_fetch(chr).to_i
+        buffer = (buffer << len) | HUFFMAN_TABLE.unsafe_fetch(chr).to_u64
+        pending += len
 
-      str.each_byte do |byte|
-        code = CODES[byte]
-        code_length = CODE_LENGTHS[byte]
-
-        # Add bits to output
-        bits_remaining = code_length
-        while bits_remaining > 0
-          # How many bits can we fit in the current byte?
-          bits_to_add = Math.min(8 - bits_in_current_byte, bits_remaining)
-
-          # Extract the next bits_to_add bits from the code
-          shift = bits_remaining - bits_to_add
-          bits = (code >> shift) & ((1 << bits_to_add) - 1)
-
-          # Add them to the current byte
-          current_byte |= (bits << (8 - bits_in_current_byte - bits_to_add)).to_u8
-          bits_in_current_byte += bits_to_add
-          bits_remaining -= bits_to_add
-
-          # If current byte is full, write it and start a new one
-          if bits_in_current_byte == 8
-            output[output.size - byte_count] = current_byte
-            byte_count -= 1
-            current_byte = 0_u8
-            bits_in_current_byte = 0
-          end
+        while pending >= 8
+          pending -= 8
+          io.write_byte((buffer >> pending).to_u8!)
         end
       end
 
-      # If there are remaining bits, pad with 1s (per RFC 7541 Section 5.2)
-      if bits_in_current_byte > 0
-        padding_bits = 8 - bits_in_current_byte
-        current_byte |= ((1 << padding_bits) - 1).to_u8
-        output[output.size - byte_count] = current_byte
-      end
-
-      output
-    end
-
-    # Encode a string using Huffman encoding and write to IO
-    #
-    # ```
-    # io = IO::Memory.new
-    # Hpack::Huffman.encode("hello", io)
-    # ```
-    def self.encode(str : String, io : IO) : Nil
-      encoded = encode(str)
-      io.write(encoded)
-    end
-
-    # Decode Huffman-encoded data
-    #
-    # ```
-    # decoded = Hpack::Huffman.decode(encoded_bytes)
-    # ```
-    def self.decode(data : Bytes) : String
-      return "" if data.empty?
-
-      root = build_decode_tree
-      result = IO::Memory.new
-      node = root
-
-      data.each do |byte|
-        node = decode_byte(byte, node, root, result)
-      end
-
-      # Validate padding if we didn't end at root
-      validate_padding(node) if node != root
-
-      result.to_s
-    end
-
-    # Process a single byte of Huffman-encoded data
-    private def self.decode_byte(byte : UInt8, node : Node, root : Node, result : IO::Memory) : Node
-      current_node = node
-
-      8.times do |bit_index|
-        bit = (byte >> (7 - bit_index)) & 1
-        current_node = process_bit(bit, current_node, root, result)
-      end
-
-      current_node
-    end
-
-    # Process a single bit
-    private def self.process_bit(bit : Int32, node : Node, root : Node, result : IO::Memory) : Node
-      child = node.get_child(bit)
-      raise "Invalid Huffman encoding: no valid code path" if child.nil?
-
-      return root if write_decoded_byte(child, result)
-      child
-    end
-
-    # Write decoded byte if we've reached a leaf node
-    # Returns true if we wrote a byte (and should reset to root)
-    private def self.write_decoded_byte(node : Node, result : IO::Memory) : Bool
-      return false unless node.leaf?
-
-      # RFC 7541 Section 5.2: EOS symbol in data is an error
-      raise "Invalid Huffman encoding: EOS symbol in encoded data" if node.eos?
-
-      value = node.value
-      raise "Internal error: leaf node with nil value" if value.nil?
-
-      result.write_byte(value.to_u8)
-      true
-    end
-
-    # Validate padding bits (RFC 7541 Section 5.2)
-    private def self.validate_padding(node : Node) : Nil
-      # Padding must be all 1s and not decode to a symbol
-      temp_node = node
-      loop do
-        child = temp_node.get_child(1) # Follow path of all 1s
-        break if child.nil?
-        temp_node = child
-
-        next unless temp_node.leaf?
-
-        # Padding that looks like EOS is valid (EOS is all 1s)
-        break if temp_node.eos?
-
-        # Padding decodes to a non-EOS symbol - error
-        raise "Invalid Huffman encoding: padding decodes to a symbol"
+      if pending > 0
+        io.write_byte(((buffer << (8 - pending)) | (0xff_u64 >> pending)).to_u8!)
       end
     end
 
-    # Decode Huffman-encoded data from IO
-    #
-    # ```
-    # io = IO::Memory.new(encoded_bytes)
-    # decoded = Hpack::Huffman.decode(io, byte_count)
-    # ```
-    def self.decode(io : IO, byte_count : Int32) : String
-      data = Bytes.new(byte_count)
-      io.read_fully(data)
-      decode(data)
-    end
+    # Decode Huffman-encoded `bytes` into a `String`.
+    # Strictly validates RFC 7541 Section 5.2 (no EOS symbol, padding <= 7 bits,
+    # padding must be MSB of EOS symbol).
+    def self.decode(bytes : Bytes) : String
+      return "" if bytes.empty?
 
-    # Calculate the encoded size of a string in bytes
-    #
-    # ```
-    # size = Hpack::Huffman.encoded_size("hello")
-    # ```
-    def self.encoded_size(str : String) : Int32
-      total_bits = 0
-      str.each_byte do |byte|
-        total_bits += CODE_LENGTHS[byte]
+      # Every decoded byte consumes at least 5 encoded bits.
+      String.build((bytes.size.to_i64 * 8 // 5).to_i32) do |io|
+        state = 0
+        bit_size = 0
+
+        bytes.each do |byte|
+          {% for i in 0..7 %}
+            bit_size += 1
+            bit = byte.bit(7 - {{i}})
+
+            # State offsets are even and at most table.size - 2; bit is 0 or 1.
+            state = HUFFMAN_TRANSITIONS.unsafe_fetch(state + bit).to_i
+            raise HuffmanError.new("Unexpected Huffman EOS symbol") if state == -257
+
+            if state < 0
+              io.write_byte((-state - 1).to_u8)
+              state = 0
+              bit_size = 0
+            end
+          {% end %}
+        end
+
+        # RFC 7541 Section 5.2
+        raise HuffmanError.new("Huffman string padding is larger than 7 bits") if bit_size > 7
+        # States 0, 2, ..., 14 are the root and the first seven all-1s EOS prefixes.
+        raise HuffmanError.new("Huffman string padding must use MSB of EOS symbol") unless state <= 14
       end
-      (total_bits + 7) // 8
     end
 
-    # Check if Huffman encoding would reduce the size
-    #
-    # ```
-    # if Hpack::Huffman.should_encode?("hello")
-    #   # Encoding would save space
-    # end
-    # ```
-    def self.should_encode?(str : String) : Bool
-      return false if str.empty?
-      encoded_size(str) < str.bytesize
+    # Decode `length` Huffman-encoded bytes from `io`.
+    def self.decode(io : IO, length : Int32) : String
+      return "" if length == 0
+      raise HuffmanError.new("Invalid Huffman length: #{length}") if length < 0
+
+      if io.is_a?(IO::Memory)
+        remaining = io.size - io.pos
+        raise HuffmanError.new("Unexpected EOF reading Huffman data") if length > remaining
+        slice = io.to_slice[io.pos, length]
+        io.pos += length
+        return decode(slice)
+      end
+
+      bytes = Bytes.new(length)
+      io.read_fully(bytes)
+      decode(bytes)
+    rescue ex : IO::EOFError
+      raise HuffmanError.new("Unexpected EOF reading Huffman data", cause: ex)
     end
+
+    private HUFFMAN_TABLE = Slice(UInt32).literal(
+      0b1111111111000,
+      0b11111111111111111011000,
+      0b1111111111111111111111100010,
+      0b1111111111111111111111100011,
+      0b1111111111111111111111100100,
+      0b1111111111111111111111100101,
+      0b1111111111111111111111100110,
+      0b1111111111111111111111100111,
+      0b1111111111111111111111101000,
+      0b111111111111111111101010,
+      0b111111111111111111111111111100,
+      0b1111111111111111111111101001,
+      0b1111111111111111111111101010,
+      0b111111111111111111111111111101,
+      0b1111111111111111111111101011,
+      0b1111111111111111111111101100,
+      0b1111111111111111111111101101,
+      0b1111111111111111111111101110,
+      0b1111111111111111111111101111,
+      0b1111111111111111111111110000,
+      0b1111111111111111111111110001,
+      0b1111111111111111111111110010,
+      0b111111111111111111111111111110,
+      0b1111111111111111111111110011,
+      0b1111111111111111111111110100,
+      0b1111111111111111111111110101,
+      0b1111111111111111111111110110,
+      0b1111111111111111111111110111,
+      0b1111111111111111111111111000,
+      0b1111111111111111111111111001,
+      0b1111111111111111111111111010,
+      0b1111111111111111111111111011,
+      0b010100,
+      0b1111111000,
+      0b1111111001,
+      0b111111111010,
+      0b1111111111001,
+      0b010101,
+      0b11111000,
+      0b11111111010,
+      0b1111111010,
+      0b1111111011,
+      0b11111001,
+      0b11111111011,
+      0b11111010,
+      0b010110,
+      0b010111,
+      0b011000,
+      0b00000,
+      0b00001,
+      0b00010,
+      0b011001,
+      0b011010,
+      0b011011,
+      0b011100,
+      0b011101,
+      0b011110,
+      0b011111,
+      0b1011100,
+      0b11111011,
+      0b111111111111100,
+      0b100000,
+      0b111111111011,
+      0b1111111100,
+      0b1111111111010,
+      0b100001,
+      0b1011101,
+      0b1011110,
+      0b1011111,
+      0b1100000,
+      0b1100001,
+      0b1100010,
+      0b1100011,
+      0b1100100,
+      0b1100101,
+      0b1100110,
+      0b1100111,
+      0b1101000,
+      0b1101001,
+      0b1101010,
+      0b1101011,
+      0b1101100,
+      0b1101101,
+      0b1101110,
+      0b1101111,
+      0b1110000,
+      0b1110001,
+      0b1110010,
+      0b11111100,
+      0b1110011,
+      0b11111101,
+      0b1111111111011,
+      0b1111111111111110000,
+      0b1111111111100,
+      0b11111111111100,
+      0b100010,
+      0b111111111111101,
+      0b00011,
+      0b100011,
+      0b00100,
+      0b100100,
+      0b00101,
+      0b100101,
+      0b100110,
+      0b100111,
+      0b00110,
+      0b1110100,
+      0b1110101,
+      0b101000,
+      0b101001,
+      0b101010,
+      0b00111,
+      0b101011,
+      0b1110110,
+      0b101100,
+      0b01000,
+      0b01001,
+      0b101101,
+      0b1110111,
+      0b1111000,
+      0b1111001,
+      0b1111010,
+      0b1111011,
+      0b111111111111110,
+      0b11111111100,
+      0b11111111111101,
+      0b1111111111101,
+      0b1111111111111111111111111100,
+      0b11111111111111100110,
+      0b1111111111111111010010,
+      0b11111111111111100111,
+      0b11111111111111101000,
+      0b1111111111111111010011,
+      0b1111111111111111010100,
+      0b1111111111111111010101,
+      0b11111111111111111011001,
+      0b1111111111111111010110,
+      0b11111111111111111011010,
+      0b11111111111111111011011,
+      0b11111111111111111011100,
+      0b11111111111111111011101,
+      0b11111111111111111011110,
+      0b111111111111111111101011,
+      0b11111111111111111011111,
+      0b111111111111111111101100,
+      0b111111111111111111101101,
+      0b1111111111111111010111,
+      0b11111111111111111100000,
+      0b111111111111111111101110,
+      0b11111111111111111100001,
+      0b11111111111111111100010,
+      0b11111111111111111100011,
+      0b11111111111111111100100,
+      0b111111111111111011100,
+      0b1111111111111111011000,
+      0b11111111111111111100101,
+      0b1111111111111111011001,
+      0b11111111111111111100110,
+      0b11111111111111111100111,
+      0b111111111111111111101111,
+      0b1111111111111111011010,
+      0b111111111111111011101,
+      0b11111111111111101001,
+      0b1111111111111111011011,
+      0b1111111111111111011100,
+      0b11111111111111111101000,
+      0b11111111111111111101001,
+      0b111111111111111011110,
+      0b11111111111111111101010,
+      0b1111111111111111011101,
+      0b1111111111111111011110,
+      0b111111111111111111110000,
+      0b111111111111111011111,
+      0b1111111111111111011111,
+      0b11111111111111111101011,
+      0b11111111111111111101100,
+      0b111111111111111100000,
+      0b111111111111111100001,
+      0b1111111111111111100000,
+      0b111111111111111100010,
+      0b11111111111111111101101,
+      0b1111111111111111100001,
+      0b11111111111111111101110,
+      0b11111111111111111101111,
+      0b11111111111111101010,
+      0b1111111111111111100010,
+      0b1111111111111111100011,
+      0b1111111111111111100100,
+      0b11111111111111111110000,
+      0b1111111111111111100101,
+      0b1111111111111111100110,
+      0b11111111111111111110001,
+      0b11111111111111111111100000,
+      0b11111111111111111111100001,
+      0b11111111111111101011,
+      0b1111111111111110001,
+      0b1111111111111111100111,
+      0b11111111111111111110010,
+      0b1111111111111111101000,
+      0b1111111111111111111101100,
+      0b11111111111111111111100010,
+      0b11111111111111111111100011,
+      0b11111111111111111111100100,
+      0b111111111111111111111011110,
+      0b111111111111111111111011111,
+      0b11111111111111111111100101,
+      0b111111111111111111110001,
+      0b1111111111111111111101101,
+      0b1111111111111110010,
+      0b111111111111111100011,
+      0b11111111111111111111100110,
+      0b111111111111111111111100000,
+      0b111111111111111111111100001,
+      0b11111111111111111111100111,
+      0b111111111111111111111100010,
+      0b111111111111111111110010,
+      0b111111111111111100100,
+      0b111111111111111100101,
+      0b11111111111111111111101000,
+      0b11111111111111111111101001,
+      0b1111111111111111111111111101,
+      0b111111111111111111111100011,
+      0b111111111111111111111100100,
+      0b111111111111111111111100101,
+      0b11111111111111101100,
+      0b111111111111111111110011,
+      0b11111111111111101101,
+      0b111111111111111100110,
+      0b1111111111111111101001,
+      0b111111111111111100111,
+      0b111111111111111101000,
+      0b11111111111111111110011,
+      0b1111111111111111101010,
+      0b1111111111111111101011,
+      0b1111111111111111111101110,
+      0b1111111111111111111101111,
+      0b111111111111111111110100,
+      0b111111111111111111110101,
+      0b11111111111111111111101010,
+      0b11111111111111111110100,
+      0b11111111111111111111101011,
+      0b111111111111111111111100110,
+      0b11111111111111111111101100,
+      0b11111111111111111111101101,
+      0b111111111111111111111100111,
+      0b111111111111111111111101000,
+      0b111111111111111111111101001,
+      0b111111111111111111111101010,
+      0b111111111111111111111101011,
+      0b1111111111111111111111111110,
+      0b111111111111111111111101100,
+      0b111111111111111111111101101,
+      0b111111111111111111111101110,
+      0b111111111111111111111101111,
+      0b111111111111111111111110000,
+      0b11111111111111111111101110,
+    )
+
+    private HUFFMAN_LENGTHS = Slice(UInt8).literal(
+      13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28,
+      28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13,
+      6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8,
+      15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+      7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5,
+      7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20,
+      22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22,
+      23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22, 21, 20, 22, 22,
+      23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23,
+      23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26,
+      26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26,
+      26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24,
+      24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26
+    )
+
+    # Each state has transitions for bits 0 and 1.
+    # Nonnegative entries are state offsets; negative entries encode -byte - 1.
+    # -257 rejects the EOS symbol.
+    private HUFFMAN_TRANSITIONS = Slice(Int16).literal(
+      132, 2, 186, 4, 208, 6, 238, 8, 288, 10, 150, 12, 246, 14, 142, 16, 154,
+      18, 146, 20, 22, 26, 24, 204, -1, -37, 254, 28, 256, 30, 196, 32, -124,
+      34, 248, 36, 300, 38, 40, 50, 398, 42, 432, 44, 46, 324, 48, 322, -2,
+      -136, 334, 52, 82, 54, 382, 56, 422, 58, 458, 60, 62, 90, 64, 76, 66,
+      70, -255, 68, -3, -4, 72, 74, -5, -6, -7, -8, 78, 104, 80, 102, -9, -12,
+      416, 84, 86, 330, -240, 88, -10, -143, 110, 92, 126, 94, 294, 96, -250,
+      98, 100, 118, -11, -14, -13, -15, 106, 108, -16, -17, -18, -19, 112,
+      120, 114, 116, -20, -21, -22, -24, -23, -257, 122, 124, -25, -26, -27,
+      -28, 128, 130, -29, -30, -31, -32, 170, 134, 136, 164, 286, 138, 140,
+      162, -33, -38, 144, 158, -34, -35, -125, 148, -36, -63, 152, 160, -39,
+      -43, -64, 156, -40, -44, -41, -42, -45, -60, -46, -47, 166, 180, 168,
+      178, -48, -52, 172, 260, 174, 176, -49, -50, -51, -98, -53, -54, 182,
+      184, -55, -56, -57, -58, 198, 188, 276, 190, 284, 192, 194, 206, -59,
+      -67, -61, -97, 200, 264, 202, 258, -62, -66, -65, -92, -68, -69, 210,
+      224, 212, 218, 214, 216, -70, -71, -72, -73, 220, 222, -74, -75, -76,
+      -77, 226, 232, 228, 230, -78, -79, -80, -81, 234, 236, -82, -83, -84,
+      -85, 240, 272, 242, 244, -86, -87, -88, -90, -89, -91, 250, 310, 252,
+      296, -93, -196, -94, -127, -95, -126, -96, -99, 262, 270, -100, -102,
+      266, 268, -101, -103, -104, -105, -106, -112, 274, 282, -107, -108, 278,
+      280, -109, -110, -111, -113, -114, -119, -115, -118, -116, -117, 290,
+      292, -120, -121, -122, -123, -128, -221, -209, 298, -129, -131, 392,
+      302, 304, 356, 306, 316, -231, 308, -130, -133, 312, 350, 314, 408,
+      -132, -163, 318, 320, -134, -135, -137, -147, -138, -139, 326, 328,
+      -140, -141, -142, -144, 332, 342, -145, -146, 336, 370, 338, 346, 340,
+      344, -148, -150, -149, -160, -151, -152, 348, 362, -153, -156, 482, 352,
+      354, 376, -154, -162, 358, 366, 360, 364, -155, -157, -158, -159, -161,
+      -164, 368, 380, -165, -170, 372, 388, 374, 378, -166, -167, -168, -173,
+      -169, -175, -171, -174, 384, 436, 386, 468, -172, -207, 390, 406, -176,
+      -181, 394, 470, 396, 404, -177, -178, 400, 412, 402, 410, -179, -182,
+      -180, -210, -183, -184, -185, -195, -186, -187, 414, 420, -188, -190,
+      418, 430, -189, -192, -191, -197, 424, 448, 426, 444, 428, 442, -193,
+      -194, -198, -232, 434, 486, -199, -229, 490, 438, 440, 488, -200, -208,
+      -201, -202, 446, 456, -203, -206, 474, 450, 496, 452, -256, 454, -204,
+      -205, -211, -214, 460, 498, 462, 478, 464, 466, -212, -213, -215, -222,
+      -216, -226, 472, 484, -217, -218, 476, 492, -219, -220, 480, 494, -223,
+      -224, -225, -227, -228, -230, -233, -234, -235, -236, -237, -238, -239,
+      -241, -242, -245, -243, -244, 500, 506, 502, 504, -246, -247, -248,
+      -249, 508, 510, -251, -252, -253, -254,
+    )
   end
 end
