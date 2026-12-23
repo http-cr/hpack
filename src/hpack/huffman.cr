@@ -129,7 +129,7 @@ module Hpack
         bytes.each do |byte|
           {% for i in 0..7 %}
             bit_size += 1
-            bit = byte.bit(7 - {{i}})
+            bit = byte.bit(7 - {{ i }})
 
             # State offsets are even and at most table.size - 2; bit is 0 or 1.
             state = HUFFMAN_TRANSITIONS.unsafe_fetch(state + bit).to_i
