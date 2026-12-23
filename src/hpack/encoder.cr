@@ -6,10 +6,36 @@ require "./huffman"
 require "./decoder"
 
 module Hpack
-  # HPACK (Header Compression for HTTP/2) encoder
-  # Implements RFC 7541: https://tools.ietf.org/html/rfc7541
+  # Stateful HPACK (Header Compression for HTTP/2) encoder implementing
+  # [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541).
+  #
+  # An `Encoder` maintains a dynamic header table across sequential header blocks
+  # on a single HTTP/2 connection, optionally applies RFC 7541 Appendix B Huffman
+  # coding when it saves bytes, and encodes sensitive headers using Literal Header
+  # Field Never Indexed representations (RFC 7541 Section 7.1.3).
+  #
+  # Because dynamic table state is mutated during encoding, each HTTP/2 connection
+  # should own its own `Encoder` instance.
+  #
+  # ```
+  # encoder = Hpack::Encoder.new
+  # bytes = encoder.encode({
+  #   ":method" => "GET",
+  #   ":scheme" => "https",
+  #   ":path"   => "/",
+  #   "accept"  => "*/*",
+  # })
+  #
+  # decoder = Hpack::Decoder.new
+  # decoder.decode(bytes) # => {":method" => "GET", ":scheme" => "https", ":path" => "/", "accept" => "*/*"}
+  # ```
   class Encoder
-    # Static table from RFC 7541 Appendix A (same as Decoder)
+    # The 61-entry static header table from RFC 7541 Appendix A (shared with `Decoder::STATIC_TABLE`).
+    #
+    # ```
+    # Hpack::Encoder::STATIC_TABLE.size # => 61
+    # Hpack::Encoder::STATIC_TABLE[1]   # => {":method", "GET"}
+    # ```
     STATIC_TABLE = Decoder::STATIC_TABLE
 
     # Precomputed O(1) lookup tables for the static table
@@ -29,15 +55,56 @@ module Hpack
       map
     end
 
-    # RFC 7541 Section 7.1.3: Sensitive headers that should never be indexed
+    # Default set of sensitive header names that are never indexed
+    # (RFC 7541 Section 6.2.3 & 7.1.3).
+    #
+    # These headers (`"authorization"`, `"cookie"`, `"set-cookie"`) are always
+    # encoded using Literal Header Field Never Indexed to protect against
+    # compression side-channel attacks. Additional sensitive header names can be
+    # supplied to `#initialize`.
+    #
+    # ```
+    # Hpack::Encoder::SENSITIVE_HEADERS.includes?("authorization") # => true
+    # ```
     SENSITIVE_HEADERS = Set{
       "authorization",
       "cookie",
       "set-cookie",
     }
 
+    # Current size of the encoder's dynamic table in octets.
+    #
+    # Computed per RFC 7541 Section 4.1 as the sum of `name.bytesize + value.bytesize + 32`
+    # across all entries currently stored in the dynamic table.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # encoder.dynamic_table_size # => 0
+    # ```
     getter dynamic_table_size : Int32
+
+    # Current maximum size of the encoder's dynamic table in octets.
+    #
+    # Updated via `#update_max_table_size`, `#max_table_size=`, or
+    # `#encode_dynamic_table_size_update`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new(max_dynamic_table_size: 2048)
+    # encoder.max_dynamic_table_size # => 2048
+    # ```
     getter max_dynamic_table_size : Int32
+
+    # Whether to Huffman-encode string literals when RFC 7541 Appendix B Huffman
+    # coding produces strictly fewer bytes than the raw string (RFC 7541 Section 5.2).
+    #
+    # Defaults to `true`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # encoder.use_huffman? # => true
+    # encoder.use_huffman = false
+    # encoder.use_huffman? # => false
+    # ```
     property? use_huffman : Bool
 
     @dynamic_table : Deque(Tuple(String, String))
@@ -45,11 +112,23 @@ module Hpack
     @pending_size_update : Int32?
     @min_pending_size_update : Int32?
 
-    # Create a new HPACK encoder
+    # Creates a new HPACK encoder with an empty dynamic table.
     #
-    # - max_dynamic_table_size: Maximum size of the dynamic table (default: 4096)
-    # - use_huffman: Whether to use Huffman encoding for strings (default: true)
-    # - sensitive_headers: Additional headers to never index (default: empty)
+    # - `max_dynamic_table_size`: Maximum size of the dynamic table in octets
+    #   (default `4096`, matching HTTP/2 `SETTINGS_HEADER_TABLE_SIZE`).
+    # - `use_huffman`: Whether to apply Huffman coding to string literals when it
+    #   reduces byte length (default `true`).
+    # - `sensitive_headers`: Additional lowercase header names to merge with
+    #   `SENSITIVE_HEADERS` so they are always encoded as Never Indexed
+    #   (RFC 7541 Section 7.1.3).
+    #
+    # ```
+    # encoder = Hpack::Encoder.new(
+    #   max_dynamic_table_size: 4096,
+    #   use_huffman: true,
+    #   sensitive_headers: Set{"x-api-key"},
+    # )
+    # ```
     def initialize(@max_dynamic_table_size : Int32 = 4096, @use_huffman : Bool = true, sensitive_headers : Set(String) = Set(String).new)
       @dynamic_table = Deque(Tuple(String, String)).new
       @dynamic_table_size = 0
@@ -58,14 +137,37 @@ module Hpack
       @min_pending_size_update = nil
     end
 
-    # Encode headers (Hash) to HPACK format
+    # Encodes a `Hash(String, String)` of headers into an HPACK header block.
+    #
+    # Emits any queued dynamic table size updates (from `#update_max_table_size`)
+    # at the beginning of the block per RFC 7541 Section 4.2.
+    #
+    # Raises `Error` if any header name contains an ASCII uppercase character
+    # (RFC 9113 Section 8.2.1).
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # bytes = encoder.encode({":method" => "GET", ":path" => "/"})
+    # bytes # => Bytes[0x82, 0x84]
+    # ```
     def encode(headers : Hash(String, String)) : Bytes
       io = IO::Memory.new
       encode(headers, io)
       io.to_slice
     end
 
-    # Encode headers (Hash) to HPACK format and write to IO
+    # Encodes a `Hash(String, String)` of headers in HPACK format and writes
+    # the resulting header block directly to `io`.
+    #
+    # Emits any queued dynamic table size updates first. Raises `Error` if any
+    # header name contains an ASCII uppercase character (RFC 9113 Section 8.2.1).
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # io = IO::Memory.new
+    # encoder.encode({":method" => "GET", ":path" => "/"}, io)
+    # io.to_slice # => Bytes[0x82, 0x84]
+    # ```
     def encode(headers : Hash(String, String), io : IO) : Nil
       emit_pending_size_updates(io)
       headers.each do |name, value|
@@ -73,14 +175,42 @@ module Hpack
       end
     end
 
-    # Encode ordered header pairs (preserves duplicates like `set-cookie`) to HPACK format
+    # Encodes an ordered `Enumerable` of `{name, value}` header pairs into an
+    # HPACK header block.
+    #
+    # Preserves exact header ordering and duplicate header names (such as
+    # multiple `set-cookie` headers). Emits any queued dynamic table size updates
+    # first.
+    #
+    # Raises `Error` if any header name contains an ASCII uppercase character
+    # (RFC 9113 Section 8.2.1).
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # bytes = encoder.encode([
+    #   {":status", "200"},
+    #   {"set-cookie", "a=1"},
+    #   {"set-cookie", "b=2"},
+    # ])
+    # ```
     def encode(headers : Enumerable(Tuple(String, String))) : Bytes
       io = IO::Memory.new
       encode(headers, io)
       io.to_slice
     end
 
-    # Encode ordered header pairs to HPACK format and write to IO
+    # Encodes an ordered `Enumerable` of `{name, value}` header pairs directly
+    # to `io`, preserving exact order and duplicate header names.
+    #
+    # Emits any queued dynamic table size updates first. Raises `Error` if any
+    # header name contains an ASCII uppercase character (RFC 9113 Section 8.2.1).
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # io = IO::Memory.new
+    # encoder.encode([{":method", "POST"}, {":path", "/items"}], io)
+    # io.to_slice # => Bytes[0x83, ...]
+    # ```
     def encode(headers : Enumerable(Tuple(String, String)), io : IO) : Nil
       emit_pending_size_updates(io)
       headers.each do |name, value|
@@ -88,14 +218,41 @@ module Hpack
       end
     end
 
-    # Encode `HTTP::Headers` (emitting pseudo-headers first, then regular headers lowercased).
+    # Encodes an `HTTP::Headers` instance into an HPACK header block.
+    #
+    # Emits pseudo-headers (names starting with `:`) before regular headers per
+    # RFC 9113 Section 8.3, automatically ASCII-downcases header names, and emits
+    # multi-value headers as separate header fields in order. Emits any queued
+    # dynamic table size updates first.
+    #
+    # ```
+    # headers = HTTP::Headers{
+    #   "Content-Type" => "application/json",
+    #   ":method"      => "GET",
+    #   ":path"        => "/api",
+    # }
+    # encoder = Hpack::Encoder.new
+    # bytes = encoder.encode(headers)
+    # ```
     def encode(headers : HTTP::Headers) : Bytes
       io = IO::Memory.new
       encode(headers, io)
       io.to_slice
     end
 
-    # Encode `HTTP::Headers` directly to `io` (emitting pseudo-headers first per RFC 9113 §8.3).
+    # Encodes an `HTTP::Headers` instance directly to `io`.
+    #
+    # Emits pseudo-headers (names starting with `:`) before regular headers per
+    # RFC 9113 Section 8.3, automatically ASCII-downcases header names, and emits
+    # multi-value headers as separate header fields in order. Emits any queued
+    # dynamic table size updates first.
+    #
+    # ```
+    # headers = HTTP::Headers{":status" => "200", "Content-Type" => "text/plain"}
+    # encoder = Hpack::Encoder.new
+    # io = IO::Memory.new
+    # encoder.encode(headers, io)
+    # ```
     def encode(headers : HTTP::Headers, io : IO) : Nil
       emit_pending_size_updates(io)
       headers.each do |name, values|
@@ -117,8 +274,22 @@ module Hpack
       str
     end
 
-    # Queues a Dynamic Table Size Update instruction to be emitted at the start of the next `#encode` call
-    # per RFC 7541 Section 4.2.
+    # Updates `#max_dynamic_table_size`, evicts entries if needed, and queues a
+    # Dynamic Table Size Update instruction to be emitted at the start of the
+    # next `#encode` call per RFC 7541 Section 4.2.
+    #
+    # If called multiple times before the next `#encode` (for example, shrinking
+    # and then growing the table), the encoder tracks the minimum intermediate
+    # size and emits both the minimum and final size updates as required by
+    # RFC 7541 Section 4.2.
+    #
+    # Raises `Error` if `size < 0`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # encoder.update_max_table_size(1024)
+    # encoder.max_dynamic_table_size # => 1024
+    # ```
     def update_max_table_size(size : Int32) : Nil
       raise Error.new("Invalid dynamic table size: #{size}") if size < 0
       @max_dynamic_table_size = size
@@ -132,13 +303,35 @@ module Hpack
       @pending_size_update = size
     end
 
-    # Alias for `#update_max_table_size`
+    # Alias for `#update_max_table_size`.
+    #
+    # Updates `#max_dynamic_table_size`, evicts entries if needed, and queues a
+    # Dynamic Table Size Update instruction for the next `#encode` call.
+    # Raises `Error` if `size < 0`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # encoder.max_table_size = 512
+    # encoder.max_dynamic_table_size # => 512
+    # ```
     def max_table_size=(size : Int32) : Nil
       update_max_table_size(size)
     end
 
-    # Encode dynamic table size update (Section 6.3)
-    # Format: 001xxxxx
+    # Immediately encodes a Dynamic Table Size Update instruction (`001xxxxx`,
+    # RFC 7541 Section 6.3) for `size` into `io`.
+    #
+    # Also updates `#max_dynamic_table_size`, evicts entries if needed, and
+    # clears any previously queued size updates.
+    #
+    # Raises `Error` if `size < 0`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # io = IO::Memory.new
+    # encoder.encode_dynamic_table_size_update(1024, io)
+    # encoder.max_dynamic_table_size # => 1024
+    # ```
     def encode_dynamic_table_size_update(size : Int32, io : IO) : Nil
       raise Error.new("Invalid dynamic table size: #{size}") if size < 0
       encode_integer(size, 5, 0x20, io)

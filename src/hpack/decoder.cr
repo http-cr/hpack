@@ -4,10 +4,38 @@ require "./error"
 require "./huffman"
 
 module Hpack
-  # HPACK (Header Compression for HTTP/2) decoder
-  # Implements RFC 7541: https://tools.ietf.org/html/rfc7541
+  # Stateful HPACK (Header Compression for HTTP/2) decoder implementing
+  # [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541).
+  #
+  # A `Decoder` maintains a dynamic header table across sequential header blocks
+  # on a single HTTP/2 connection. Because dynamic table state is mutated during
+  # decoding, each connection should own its own `Decoder` instance (it is not
+  # safe to share concurrently across fibers without synchronization).
+  #
+  # ```
+  # encoder = Hpack::Encoder.new
+  # decoder = Hpack::Decoder.new
+  #
+  # block = encoder.encode([
+  #   {":method", "GET"},
+  #   {":path", "/"},
+  #   {"set-cookie", "a=1"},
+  #   {"set-cookie", "b=2"},
+  # ])
+  #
+  # decoder.decode_list(block)
+  # # => [{":method", "GET"}, {":path", "/"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}]
+  # ```
   class Decoder
-    # Static table from RFC 7541 Appendix A
+    # The 61-entry static header table defined in RFC 7541 Appendix A.
+    #
+    # HPACK wire indices are 1-based (`1..61`), while this array is 0-based
+    # (`STATIC_TABLE[0]` corresponds to HPACK index `1`, `{":authority", ""}`).
+    #
+    # ```
+    # Hpack::Decoder::STATIC_TABLE.size # => 61
+    # Hpack::Decoder::STATIC_TABLE[1]   # => {":method", "GET"}
+    # ```
     STATIC_TABLE = [
       {":authority", ""},
       {":method", "GET"},
@@ -72,20 +100,92 @@ module Hpack
       {"www-authenticate", ""},
     ]
 
+    # Current size of the dynamic table in octets.
+    #
+    # Computed per RFC 7541 Section 4.1 as the sum of `name.bytesize + value.bytesize + 32`
+    # across all entries currently stored in the dynamic table.
+    #
+    # ```
+    # decoder = Hpack::Decoder.new
+    # decoder.dynamic_table_size # => 0
+    # ```
     getter dynamic_table_size : Int32
+
+    # Active maximum size of the dynamic table in octets.
+    #
+    # Initialized to the `max_dynamic_table_size` passed to `#initialize` and may
+    # be lowered or raised (up to `#protocol_max_dynamic_table_size`) by Dynamic
+    # Table Size Update instructions in decoded header blocks (RFC 7541 Section 4.2).
+    #
+    # ```
+    # decoder = Hpack::Decoder.new(max_dynamic_table_size: 2048)
+    # decoder.max_dynamic_table_size # => 2048
+    # ```
     getter max_dynamic_table_size : Int32
+
+    # Protocol-negotiated upper bound on the dynamic table size in octets
+    # (for example, HTTP/2 `SETTINGS_HEADER_TABLE_SIZE`, RFC 9113 Section 6.5.2).
+    #
+    # Updated via `#max_table_size=`. Any Dynamic Table Size Update instruction
+    # in a decoded header block exceeding this value raises `DecodingError`.
+    #
+    # ```
+    # decoder = Hpack::Decoder.new
+    # decoder.protocol_max_dynamic_table_size # => 4096
+    # decoder.max_table_size = 1024
+    # decoder.protocol_max_dynamic_table_size # => 1024
+    # ```
     getter protocol_max_dynamic_table_size : Int32
+
+    # Whether literal header names are validated to contain no ASCII uppercase
+    # characters (`A`–`Z`) per RFC 9113 Section 8.2.1.
+    #
+    # Defaults to `true`. When enabled, decoding a literal header field whose
+    # name contains an uppercase ASCII letter raises `DecodingError`.
+    #
+    # ```
+    # decoder = Hpack::Decoder.new
+    # decoder.validate_names? # => true
+    # decoder.validate_names = false
+    # decoder.validate_names? # => false
+    # ```
     property? validate_names : Bool
 
     @dynamic_table : Deque(Tuple(String, String))
 
+    # Creates a new HPACK decoder with an empty dynamic table.
+    #
+    # - `max_dynamic_table_size`: Initial maximum dynamic table size in octets
+    #   (default `4096`, matching HTTP/2 `SETTINGS_HEADER_TABLE_SIZE` per RFC 9113
+    #   Section 6.5.2). Also sets `#protocol_max_dynamic_table_size`.
+    # - `validate_names`: When `true` (default), rejects literal header names
+    #   containing ASCII uppercase letters per RFC 9113 Section 8.2.1.
+    #
+    # ```
+    # decoder = Hpack::Decoder.new(max_dynamic_table_size: 4096, validate_names: true)
+    # decoder.dynamic_table_size # => 0
+    # ```
     def initialize(@max_dynamic_table_size : Int32 = 4096, @validate_names : Bool = true)
       @protocol_max_dynamic_table_size = @max_dynamic_table_size
       @dynamic_table = Deque(Tuple(String, String)).new
       @dynamic_table_size = 0
     end
 
-    # Update the protocol-negotiated maximum dynamic table size (e.g. from SETTINGS_HEADER_TABLE_SIZE).
+    # Updates the protocol-negotiated maximum dynamic table size
+    # (`#protocol_max_dynamic_table_size`), e.g., when applying an HTTP/2
+    # `SETTINGS_HEADER_TABLE_SIZE` value (RFC 9113 Section 6.5.2).
+    #
+    # If the active `#max_dynamic_table_size` exceeds `new_max`, it is clamped
+    # to `new_max` and the oldest entries are evicted from the dynamic table.
+    #
+    # Raises `DecodingError` if `new_max < 0`.
+    #
+    # ```
+    # decoder = Hpack::Decoder.new
+    # decoder.max_table_size = 1024
+    # decoder.protocol_max_dynamic_table_size # => 1024
+    # decoder.max_dynamic_table_size          # => 1024
+    # ```
     def max_table_size=(new_max : Int32) : Nil
       raise DecodingError.new("Invalid max dynamic table size: #{new_max}") if new_max < 0
       @protocol_max_dynamic_table_size = new_max
@@ -95,8 +195,31 @@ module Hpack
       end
     end
 
-    # Decode HPACK-encoded header block, yielding each `(name, value)` pair in order.
-    # Preserves duplicate header names (such as `set-cookie` or `cookie`).
+    # Decodes an HPACK-encoded header block, yielding each `(name, value)` pair
+    # in wire order.
+    #
+    # Preserves duplicate header names (such as `set-cookie` or `cookie`) and
+    # updates the dynamic table according to RFC 7541 Sections 4 and 6 (indexed
+    # fields, literal fields with/without/never indexing, and dynamic table size
+    # updates).
+    #
+    # Raises `DecodingError` (or `HuffmanError` for invalid Huffman strings) if
+    # the header block is malformed, contains an out-of-bounds index, places a
+    # dynamic table size update after a header field, exceeds
+    # `#protocol_max_dynamic_table_size`, overflows an integer, is truncated, or
+    # contains an uppercase literal header name while `#validate_names?` is `true`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # decoder = Hpack::Decoder.new
+    # block = encoder.encode([{"set-cookie", "a=1"}, {"set-cookie", "b=2"}])
+    #
+    # cookies = [] of String
+    # decoder.decode(block) do |name, value|
+    #   cookies << value if name == "set-cookie"
+    # end
+    # cookies # => ["a=1", "b=2"]
+    # ```
     def decode(data : Bytes, & : String, String ->) : Nil
       io = IO::Memory.new(data, writable: false)
       seen_header_field = false
@@ -138,8 +261,20 @@ module Hpack
       end
     end
 
-    # Decode HPACK-encoded header block into an ordered array of `{name, value}` pairs.
-    # Preserves duplicate header names and exact wire ordering.
+    # Decodes an HPACK-encoded header block into an ordered `Array` of
+    # `{name, value}` tuples.
+    #
+    # Preserves duplicate header names and exact wire ordering. Raises
+    # `DecodingError` (or `HuffmanError`) on malformed input; see `#decode(data, &)`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # decoder = Hpack::Decoder.new
+    # block = encoder.encode([{":method", "GET"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}])
+    #
+    # decoder.decode_list(block)
+    # # => [{":method", "GET"}, {"set-cookie", "a=1"}, {"set-cookie", "b=2"}]
+    # ```
     def decode_list(data : Bytes) : Array(Tuple(String, String))
       headers = Array(Tuple(String, String)).new
       decode(data) do |name, value|
@@ -148,9 +283,21 @@ module Hpack
       headers
     end
 
-    # Decode HPACK-encoded header block into a `Hash(String, String)`.
-    # Note: duplicate header names overwrite earlier values; use `#decode_list` or
-    # `#decode(data) { |name, value| ... }` when duplicate headers must be preserved.
+    # Decodes an HPACK-encoded header block into a `Hash(String, String)`.
+    #
+    # NOTE: Duplicate header names overwrite earlier values. Use `#decode_list`
+    # or `#decode(data) { |name, value| ... }` when duplicate headers (such as
+    # `set-cookie`) must be preserved.
+    #
+    # Raises `DecodingError` (or `HuffmanError`) on malformed input; see `#decode(data, &)`.
+    #
+    # ```
+    # encoder = Hpack::Encoder.new
+    # decoder = Hpack::Decoder.new
+    # block = encoder.encode({":method" => "GET", ":path" => "/"})
+    #
+    # decoder.decode(block) # => {":method" => "GET", ":path" => "/"}
+    # ```
     def decode(data : Bytes) : Hash(String, String)
       headers = {} of String => String
       decode(data) do |name, value|

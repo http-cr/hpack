@@ -2,29 +2,69 @@ require "io"
 require "./error"
 
 module Hpack
-  # RFC 7541 Appendix B Huffman coding for HPACK and QPACK.
-  # Uses a flat transition table for fast, zero-init, thread-safe decoding
-  # and a 64-bit bit accumulator for single-pass encoding.
+  # RFC 7541 Appendix B Huffman coding for HPACK (HTTP/2) and QPACK (HTTP/3).
+  #
+  # Uses a flat static transition table for fast, zero-initialization,
+  # thread-safe decoding and a 64-bit bit accumulator for single-pass encoding.
+  # All decoding methods strictly enforce the validation rules in RFC 7541
+  # Section 5.2.
+  #
+  # ```
+  # encoded = Hpack::Huffman.encode("www.example.com")
+  # encoded.size                   # => 12
+  # Hpack::Huffman.decode(encoded) # => "www.example.com"
+  # ```
   module Huffman
-    # Returns the Huffman-encoded byte length of `string`.
+    # Returns the Huffman-encoded byte length of `string` per RFC 7541 Appendix B.
+    #
+    # Includes any trailing padding bits needed to align to an octet boundary.
+    # Returns `0` for an empty string.
+    #
+    # ```
+    # Hpack::Huffman.encoded_size("www.example.com") # => 12
+    # Hpack::Huffman.encoded_size("")                # => 0
+    # ```
     def self.encoded_size(string : String) : Int32
       bit_size = 0_i64
       string.each_byte { |chr| bit_size += HUFFMAN_LENGTHS.unsafe_fetch(chr) }
       ((bit_size + 7) // 8).to_i32
     end
 
-    # Alias for compatibility.
+    # Alias for `.encoded_size`, retained for API compatibility.
+    #
+    # Returns the Huffman-encoded byte length of `string`.
+    #
+    # ```
+    # Hpack::Huffman.encoded_bytesize("www.example.com") # => 12
+    # ```
     def self.encoded_bytesize(string : String) : Int32
       encoded_size(string)
     end
 
-    # Returns true if Huffman encoding produces strictly fewer bytes than raw bytes.
+    # Returns `true` if Huffman-encoding `string` produces strictly fewer bytes
+    # than its raw byte representation (`encoded_size(string) < string.bytesize`).
+    #
+    # Always returns `false` for empty strings.
+    #
+    # ```
+    # Hpack::Huffman.should_encode?("www.example.com") # => true
+    # Hpack::Huffman.should_encode?("")                # => false
+    # ```
     def self.should_encode?(string : String) : Bool
       return false if string.empty?
       encoded_size(string) < string.bytesize
     end
 
-    # Huffman-encode `string` into a newly allocated `Bytes`.
+    # Huffman-encodes `string` per RFC 7541 Section 5.2 and Appendix B into a
+    # newly allocated `Bytes` slice.
+    #
+    # Any trailing partial byte is padded with the most significant bits of the
+    # EOS symbol (`1` bits). Returns `Bytes.empty` if `string` is empty.
+    #
+    # ```
+    # bytes = Hpack::Huffman.encode("custom-key")
+    # bytes.hexstring # => "25a849e95ba97d7f"
+    # ```
     def self.encode(string : String) : Bytes
       return Bytes.empty if string.empty?
       io = IO::Memory.new(encoded_size(string))
@@ -32,7 +72,17 @@ module Hpack
       io.to_slice
     end
 
-    # Huffman-encode `string` directly into `io` without intermediate allocations.
+    # Huffman-encodes `string` directly into `io` without intermediate buffer
+    # allocations.
+    #
+    # Writes nothing if `string` is empty. Any trailing partial byte is padded
+    # with `1` bits (MSB of the EOS symbol) per RFC 7541 Section 5.2.
+    #
+    # ```
+    # io = IO::Memory.new
+    # Hpack::Huffman.encode("www.example.com", io)
+    # io.to_slice.size # => 12
+    # ```
     def self.encode(string : String, io : IO) : Nil
       return if string.empty?
 
@@ -55,9 +105,19 @@ module Hpack
       end
     end
 
-    # Decode Huffman-encoded `bytes` into a `String`.
-    # Strictly validates RFC 7541 Section 5.2 (no EOS symbol, padding <= 7 bits,
-    # padding must be MSB of EOS symbol).
+    # Decodes RFC 7541 Appendix B Huffman-encoded `bytes` into a `String`.
+    #
+    # Returns `""` if `bytes` is empty. Strictly validates RFC 7541 Section 5.2:
+    #
+    # Raises `HuffmanError` if:
+    # - The EOS symbol appears in the bitstream
+    # - Trailing padding is strictly longer than 7 bits
+    # - Trailing padding does not consist of the MSB of the EOS symbol (`1` bits)
+    #
+    # ```
+    # encoded = Hpack::Huffman.encode("no-cache")
+    # Hpack::Huffman.decode(encoded) # => "no-cache"
+    # ```
     def self.decode(bytes : Bytes) : String
       return "" if bytes.empty?
 
@@ -90,7 +150,19 @@ module Hpack
       end
     end
 
-    # Decode `length` Huffman-encoded bytes from `io`.
+    # Reads and decodes `length` Huffman-encoded bytes from `io` into a `String`.
+    #
+    # Uses zero-copy slicing when `io` is an `IO::Memory`. Returns `""` when
+    # `length == 0`.
+    #
+    # Raises `HuffmanError` if `length < 0`, if `io` reaches EOF before `length`
+    # bytes can be read, or if the Huffman bitstream violates RFC 7541 Section 5.2.
+    #
+    # ```
+    # encoded = Hpack::Huffman.encode("www.example.com")
+    # io = IO::Memory.new(encoded)
+    # Hpack::Huffman.decode(io, encoded.size) # => "www.example.com"
+    # ```
     def self.decode(io : IO, length : Int32) : String
       return "" if length == 0
       raise HuffmanError.new("Invalid Huffman length: #{length}") if length < 0
