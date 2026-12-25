@@ -49,8 +49,9 @@ describe Hpack::SearchableDynamicTable do
 
   it "keeps newer duplicates findable when an older one is evicted" do
     table = Hpack::SearchableDynamicTable.new(68)
-    3.times { table.add(field("a", "1")) }
-    table.size.should eq(2)
+    2.times { table.add(field("a", "1")) }
+    table.capacity = 34
+    table.size.should eq(1)
     table.position(field("a", "1")).should eq(0)
     table.name_position("a").should eq(0)
   end
