@@ -102,6 +102,12 @@ describe Hpack::Huffman do
     end
   end
 
+  it "refuses input whose result might not fit into a String" do
+    # The size is checked before anything is read.
+    input = Slice.new(Bytes[0].to_unsafe, 1_400_000_000)
+    expect_raises(Hpack::HuffmanError, "Huffman string of 1400000000 bytes is too long") { Hpack::Huffman.decode(input) }
+  end
+
   it "accepts up to 7 bits of padding and rejects more" do
     Hpack::Huffman.decode(bytes(CODES['a'.ord] + "111")).should eq("a")
     # "aaaaa" and one 8-bit code leave 7 bits.

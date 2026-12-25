@@ -15,7 +15,7 @@ output=$(mktemp)
 
 "$server" "$port" >"$output" &
 pid=$!
-trap 'kill $pid 2>/dev/null || true; rm -f "$output"' EXIT
+trap 'kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; rm -f "$output"' EXIT
 
 tries=0
 until grep -q Listening "$output"; do

@@ -115,10 +115,7 @@ module Hpack
       bytes = value.to_slice
       return true if bytes.empty?
       return false if blank?(bytes.unsafe_fetch(0)) || blank?(bytes.unsafe_fetch(bytes.size - 1))
-      # Without an early exit, so that the compiler can vectorize the loop.
-      found = false
-      bytes.each { |byte| found |= (byte == 0x00) | (byte == 0x0a) | (byte == 0x0d) }
-      !found
+      bytes.none? { |byte| byte < 0x20 && byte.in?(0x00, 0x0a, 0x0d) }
     end
 
     private def self.blank?(byte : UInt8) : Bool
