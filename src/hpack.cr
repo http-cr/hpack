@@ -1,43 +1,24 @@
 require "./hpack/*"
 
-# HPACK (Header Compression for HTTP/2) encoder, decoder, and Huffman codec.
+# HPACK header compression for HTTP/2
+# ([RFC 7541](https://www.rfc-editor.org/rfc/rfc7541)), with the field validity
+# checks of [RFC 9113 Section 8.2.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1).
 #
-# Implements [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541) (HPACK) with
-# [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113) HTTP/2 header validation
-# rules. The `Hpack::Huffman` module is also reusable by QPACK (HTTP/3)
-# implementations.
-#
-# ### Main Components
-#
-# - `Hpack::Encoder`: Stateful HPACK header block encoder with dynamic table
-#   management, optional Huffman compression, and never-indexed sensitive headers.
-# - `Hpack::Decoder`: Stateful HPACK header block decoder with dynamic table
-#   management and strict validation.
-# - `Hpack::Huffman`: Standalone RFC 7541 Appendix B Huffman encoder/decoder.
-# - `Hpack::Error`, `Hpack::DecodingError`, `Hpack::HuffmanError`: Exception hierarchy.
+# - `Encoder` and `Decoder` each hold the compression state of one direction of a
+#   connection.
+# - `HeaderField` is a name, a value and a never-indexed marking.
+# - `Huffman` is the string code, which QPACK (HTTP/3) uses too.
 #
 # ```
-# require "hpack"
-#
 # encoder = Hpack::Encoder.new
 # decoder = Hpack::Decoder.new
 #
-# block = encoder.encode({
-#   ":method" => "GET",
-#   ":scheme" => "https",
-#   ":path"   => "/index.html",
-#   "accept"  => "text/html",
-# })
-#
-# headers = decoder.decode(block)
-# headers[":method"] # => "GET"
-# headers["accept"]  # => "text/html"
+# block = encoder.encode({":method" => "GET", ":path" => "/", "accept" => "text/html"})
+# decoder.decode(block).each do |field|
+#   puts "#{field.name}: #{field.value}"
+# end
 # ```
 module Hpack
-  # Current semantic version of the `hpack` shard.
-  #
-  # ```
-  # Hpack::VERSION # => "1.0.0"
-  # ```
+  # Version of this shard.
   VERSION = "1.0.0"
 end
