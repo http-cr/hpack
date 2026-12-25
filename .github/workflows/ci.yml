@@ -16,7 +16,12 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The minimum version in shard.yml, and the latest.
+        crystal: [ '1.10.1', latest ]
 
     steps:
     - uses: actions/checkout@v4
@@ -24,16 +29,22 @@ jobs:
     - name: Install Crystal
       uses: crystal-lang/install-crystal@v1
       with:
-        crystal: latest
+        crystal: ${{ matrix.crystal }}
 
     - name: Install dependencies
       run: shards install
 
     - name: Run specs
-      run: crystal spec --warnings=all -v
+      run: crystal spec --warnings=all --error-on-warnings -v
 
-  lint:
-    runs-on: ubuntu-latest
+    - name: Run specs with multiple threads
+      run: crystal spec -Dpreview_mt
+
+    - name: Generate documentation
+      run: crystal docs
+
+  examples:
+    runs-on: ubuntu-24.04
 
     steps:
     - uses: actions/checkout@v4
@@ -43,17 +54,39 @@ jobs:
       with:
         crystal: latest
 
-    - name: Install dependencies
-      run: shards install
+    - name: Run the examples in the documentation
+      run: crystal run --warnings=all --error-on-warnings tools/doc_examples.cr
 
-    - name: Check formatting
-      run: crystal tool format --check
+    - name: Run the benchmark
+      run: crystal run --release --warnings=all --error-on-warnings bench/hpack_bench.cr
 
-    - name: Run Ameba
-      uses: docker://ghcr.io/crystal-ameba/ameba
+  fuzz:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Build
+      run: |
+        mkdir -p bin
+        crystal build --release --warnings=all --error-on-warnings tools/fuzz.cr -o bin/fuzz
+
+    # A fixed seed for reproducible results, and a different one for every run.
+    - name: Fuzz with a fixed seed
+      run: bin/fuzz 30 1
+
+    - name: Fuzz with a new seed
+      run: bin/fuzz 30 "$GITHUB_RUN_ID"
 
   interop:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      HPACK_TEST_CASE_COMMIT: 8a1406e7d14bfcb6c046021f13cc15cfb162726d
 
     steps:
     - uses: actions/checkout@v4
@@ -63,11 +96,54 @@ jobs:
       with:
         crystal: latest
 
-    - name: Install dependencies
-      run: shards install
+    - name: Install Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
 
-    - name: Clone hpack-test-case
-      run: git clone --depth 1 https://github.com/http2jp/hpack-test-case /tmp/hpack-test-case
+    - name: Install other implementations
+      run: |
+        pip install -r tools/requirements.txt
+        sudo apt-get update
+        sudo apt-get install -y nghttp2-client
 
-    - name: Run hpack-test-case conformance specs
-      run: HPACK_TEST_CASE_DIR=/tmp/hpack-test-case crystal spec spec/hpack_test_case_spec.cr --warnings=all -v
+    - name: Fetch hpack-test-case
+      run: |
+        git init -q "$RUNNER_TEMP/corpus"
+        git -C "$RUNNER_TEMP/corpus" fetch -q --depth 1 https://github.com/http2jp/hpack-test-case "$HPACK_TEST_CASE_COMMIT"
+        git -C "$RUNNER_TEMP/corpus" checkout -q FETCH_HEAD
+
+    - name: Build
+      run: |
+        mkdir -p bin
+        for tool in corpus differential h2c_server; do
+          crystal build --release --warnings=all --error-on-warnings tools/$tool.cr -o bin/$tool
+        done
+
+    - name: Compare with Python hpack in both directions
+      run: python tools/differential.py bin/differential --connections 5000
+
+    - name: Check the hpack-test-case corpus
+      run: bin/corpus "$RUNNER_TEMP/corpus"
+
+    - name: Exchange requests with nghttp2
+      run: tools/h2c_interop.sh bin/h2c_server
+
+  lint:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Crystal
+      uses: crystal-lang/install-crystal@v1
+      with:
+        crystal: latest
+
+    - name: Check formatting
+      run: crystal tool format --check src spec tools bench
+
+    - name: Run Ameba
+      uses: docker://ghcr.io/crystal-ameba/ameba:1.6.4
+      with:
+        args: src spec tools bench
