@@ -1,0 +1,2 @@
+# The independent implementation used by tools/differential.py.
+hpack==4.2.0

@@ -1,157 +1,156 @@
 # HPACK
 
-HPACK (Header Compression for HTTP/2) encoder, decoder, and Huffman codec for Crystal, implementing [RFC 7541](https://datatracker.ietf.org/doc/html/rfc7541) with [RFC 9113](https://datatracker.ietf.org/doc/html/rfc9113) header name validation.
+HPACK header compression for HTTP/2 in Crystal: an encoder, a decoder and the Huffman
+code, implementing [RFC 7541](https://www.rfc-editor.org/rfc/rfc7541). Fields are
+checked against the minimum validity rules of
+[RFC 9113 Section 8.2.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1).
+
+This shard has no dependencies. It is not an HTTP/2 implementation: framing, settings
+and message rules are up to the caller.
 
 ## Installation
 
-Add this to your application's `shard.yml`:
+Add this to your application's `shard.yml` and run `shards install`:
 
 ```yaml
 dependencies:
   hpack:
     github: http-cr/hpack
+    version: ~> 1.0
 ```
 
 ## Usage
 
-### Decoding
-
-```crystal
-require "hpack"
-
-decoder = Hpack::Decoder.new
-encoded_headers = Bytes[0x82, 0x84] # :method GET, :path /
-
-# Ordered list of {name, value} pairs (preserves duplicate headers like set-cookie)
-pairs = decoder.decode_list(encoded_headers)
-puts pairs # [{":method", "GET"}, {":path", "/"}]
-
-# Streaming block form (preserves duplicates without allocating an intermediate array)
-decoder.decode(encoded_headers) do |name, value|
-  puts "#{name}: #{value}"
-end
-
-# Hash form (duplicate header names overwrite earlier values)
-headers = decoder.decode(encoded_headers)
-puts headers # {":method" => "GET", ":path" => "/"}
-```
-
-### Encoding
+A connection needs one `Hpack::Encoder` for the blocks it sends and one
+`Hpack::Decoder` for the blocks it receives.
 
 ```crystal
 require "hpack"
 
 encoder = Hpack::Encoder.new
+decoder = Hpack::Decoder.new
 
-# Encode from a Hash, an Enumerable of {String, String} pairs, or HTTP::Headers
-headers = [
+block = encoder.encode([
   {":method", "GET"},
   {":path", "/"},
-  {":authority", "www.example.com"},
-]
-encoded = encoder.encode(headers)
+  {"accept", "*/*"},
+])
 
-# Stream directly to an IO
-io = IO::Memory.new
-encoder.encode(headers, io)
-
-# Disable Huffman encoding if desired (enabled by default when beneficial)
-plain_encoder = Hpack::Encoder.new(use_huffman: false)
+decoder.decode(block).each do |field|
+  puts "#{field.name}: #{field.value}"
+end
 ```
 
-Sensitive headers (`authorization`, `cookie`, and `set-cookie`, plus any custom `sensitive_headers`) are encoded using the Literal Header Field Never Indexed representation per RFC 7541 Section 7.1.3.
+`#encode` returns `Bytes`. It accepts a `Hash(String, String)`, any `Enumerable` of
+`{name, value}` tuples or `Hpack::HeaderField`s, and `HTTP::Headers`. Names must be
+lowercase, except in `HTTP::Headers`, where they are converted:
 
-### Huffman Encoding/Decoding
+```crystal
+encoder = Hpack::Encoder.new
+response = encoder.encode({":status" => "200"}, HTTP::Headers{"Content-Type" => "text/plain"})
+trailers = encoder.encode(HTTP::Headers{"X-Checksum" => "abc"})
+```
+
+`#decode` returns an `Array(Hpack::HeaderField)` in wire order, including duplicates.
+Clients may split `cookie` into several fields, which have to be joined with `"; "`.
+
+### Keeping both sides in sync
+
+Compression state is shared by all streams of a connection, so:
+
+- Decode every block that arrives, in order, even for streams that were reset.
+- Send every block that `#encode` returns, in order.
+- Serialize access. Encoders and decoders are not thread-safe. Separate instances can be
+  used in parallel.
+
+### Errors
+
+| Error | Meaning | Reaction |
+|---|---|---|
+| `Hpack::DecodingError`, `Hpack::HuffmanError` | The block violates RFC 7541. The decoder cannot be used again. | Close the connection with `COMPRESSION_ERROR` |
+| `Hpack::MalformedHeaderError` | A field name or value is invalid. | Decoding: reset the stream. Encoding: nothing was encoded; fix the input |
+| `Hpack::HeaderListTooLargeError` | The decoded list exceeds `max_header_list_size`. | Refuse the request, for example with status 431 |
+
+After the last two, the encoder or decoder is still in sync with the peer. All of them
+inherit from `Hpack::Error`. Table sizes outside `0..UInt32::MAX` raise `ArgumentError`.
+
+A field is valid if its name is a lowercase token, optionally after one colon, and its
+value has no NUL, CR or LF and no space or tab at either end. The caller has to check
+everything else, such as which pseudo-headers are present, their order, and
+connection-specific fields. `Hpack::Decoder.new(validate: false)` returns invalid fields,
+to be checked with `HeaderField#valid?`.
+
+### Settings
+
+```crystal
+decoder = Hpack::Decoder.new(max_header_list_size: 32_768) # the default is 65,536; nil disables it
+encoder = Hpack::Encoder.new(max_table_size: 16_384)       # the default is 4,096
+
+# When the peer acknowledges the SETTINGS_HEADER_TABLE_SIZE that was sent to it:
+decoder.max_table_size = 8192
+
+# When SETTINGS_HEADER_TABLE_SIZE arrives from the peer:
+encoder.peer_max_table_size = 65_536
+encoder.dynamic_table_capacity # => 16384
+```
+
+Both start with the 4,096 bytes that HTTP/2 prescribes. The encoder uses the lower of its
+own maximum and the peer's, so a peer cannot make it use more memory. The caller must
+limit the size of the blocks passed to the decoder.
+
+### Sensitive fields
+
+`authorization`, `cookie`, `proxy-authorization` and `set-cookie` are always encoded as
+never-indexed literals, which protects them against attacks that observe the compressed
+size. More names can be added, and single fields can be marked. The decoder reports the
+marking, and passing decoded fields to an encoder preserves it, as proxies must do.
+
+```crystal
+encoder = Hpack::Encoder.new(sensitive_headers: ["x-api-key"])
+encoder.encode([
+  Hpack::HeaderField.new("x-session", "secret", sensitive: true),
+])
+```
+
+### Huffman code
+
+QPACK (HTTP/3) uses the same code. It can be loaded separately.
 
 ```crystal
 require "hpack/huffman"
 
 encoded = Hpack::Huffman.encode("www.example.com")
-decoded = Hpack::Huffman.decode(encoded)
-
-if Hpack::Huffman.should_encode?("some-string")
-  # Huffman encoding is strictly shorter than the raw bytes
-end
-```
-
-## API
-
-### Errors
-
-- `Hpack::Error < Exception` — base error class for all HPACK errors (including invalid encoder inputs such as uppercase header names or negative table sizes).
-- `Hpack::DecodingError < Hpack::Error` — raised on malformed HPACK input, invalid indices, integer overflow, or dynamic table size violations.
-- `Hpack::HuffmanError < Hpack::DecodingError` — raised on invalid Huffman padding, EOS symbols in input, or truncated Huffman streams.
-
-### `Hpack::Decoder`
-
-- `.new(max_dynamic_table_size : Int32 = 4096, validate_names : Bool = true)` — creates a decoder with the given maximum dynamic table size and optional RFC 9113 lowercase header name validation.
-- `#decode(data : Bytes, & : String, String ->) : Nil` — decodes a header block, yielding each `(name, value)` pair in wire order.
-- `#decode_list(data : Bytes) : Array(Tuple(String, String))` — decodes a header block into an ordered array of `{name, value}` pairs, preserving duplicates.
-- `#decode(data : Bytes) : Hash(String, String)` — decodes a header block into a `Hash(String, String)` (duplicate header names overwrite earlier values).
-- `#max_table_size=(new_max : Int32) : Nil` — updates the protocol-negotiated maximum dynamic table size (e.g., from `SETTINGS_HEADER_TABLE_SIZE`).
-- `#dynamic_table_size`, `#max_dynamic_table_size`, `#protocol_max_dynamic_table_size`, `#validate_names?` / `#validate_names=`.
-
-### `Hpack::Encoder`
-
-- `.new(max_dynamic_table_size : Int32 = 4096, use_huffman : Bool = true, sensitive_headers : Set(String) = Set(String).new)` — creates an encoder with the given maximum dynamic table size, Huffman preference, and additional never-indexed header names.
-- `#encode(headers : Hash(String, String) | Enumerable(Tuple(String, String)) | HTTP::Headers) : Bytes` — encodes headers to HPACK bytes (`HTTP::Headers` emits pseudo-headers first and lowercases header names).
-- `#encode(headers, io : IO) : Nil` — encodes headers directly to `io`.
-- `#update_max_table_size(size : Int32) : Nil` / `#max_table_size=(size : Int32) : Nil` — updates the maximum dynamic table size and queues Dynamic Table Size Update instruction(s) for the next `#encode` call per RFC 7541 Section 4.2.
-- `#encode_dynamic_table_size_update(size : Int32, io : IO) : Nil` — immediately encodes a Dynamic Table Size Update instruction to `io`.
-- `#dynamic_table_size`, `#max_dynamic_table_size`, `#use_huffman?` / `#use_huffman=`.
-
-### `Hpack::Huffman`
-
-- `.encode(string : String) : Bytes` — Huffman-encodes `string`.
-- `.encode(string : String, io : IO) : Nil` — Huffman-encodes `string` directly into `io`.
-- `.decode(bytes : Bytes) : String` — decodes Huffman-encoded bytes with strict RFC 7541 Section 5.2 validation.
-- `.decode(io : IO, length : Int32) : String` — decodes `length` Huffman-encoded bytes from `io`.
-- `.encoded_size(string : String) : Int32` (alias `.encoded_bytesize`) — computes the Huffman-encoded byte length without allocating.
-- `.should_encode?(string : String) : Bool` — returns `true` if Huffman encoding produces strictly fewer bytes than the raw string.
-
-## QPACK Compatibility
-
-The `Hpack::Huffman` module can be directly reused by QPACK implementations, as both HPACK (HTTP/2) and QPACK (HTTP/3) use the identical Huffman code table defined in RFC 7541 Appendix B.
-
-## Interoperability Testing
-
-This repository includes a spec harness for the official [http2jp/hpack-test-case](https://github.com/http2jp/hpack-test-case) corpus (`spec/hpack_test_case_spec.cr`), covering decoding across reference implementations (`nghttp2`, `go-hpack`, `node-http2-hpack`, `python-hpack`, `haskell-http2-*`, `swift-nio-hpack-*`) and encoder/decoder round-trips on `raw-data`:
-
-```bash
-git clone https://github.com/http2jp/hpack-test-case /tmp/hpack-test-case
-HPACK_TEST_CASE_DIR=/tmp/hpack-test-case crystal spec spec/hpack_test_case_spec.cr
-```
-
-## Benchmarks
-
-Run the microbenchmarks in release mode:
-
-```bash
-crystal run --release bench/hpack_bench.cr
+encoded.size                                    # => 12
+Hpack::Huffman.encoded_size("www.example.com")  # => 12
+Hpack::Huffman.decode(encoded)                  # => "www.example.com"
 ```
 
 ## Development
 
 ```bash
-# Run specs with all compiler warnings enabled
 crystal spec --warnings=all
-
-# Check formatting
-crystal tool format --check
-
-# Run linter
+crystal tool format --check src spec tools bench
 ameba
+crystal run tools/doc_examples.cr           # examples in this file and in the doc comments
+crystal run --release tools/fuzz.cr -- 60   # 60 seconds each of round trips and hostile input
+crystal run --release bench/hpack_bench.cr
 ```
+
+CI also runs these comparisons with other implementations. Usage is described at the top
+of each file:
+
+- `tools/differential.py`: the Python package `hpack`, in both directions and with damaged
+  blocks
+- `tools/corpus.cr`: the recorded sessions of
+  [hpack-test-case](https://github.com/http2jp/hpack-test-case)
+- `tools/h2c_interop.sh`: HTTP/2 connections with nghttp2 that keep resizing the tables
 
 ## Contributing
 
 1. Fork it (<https://github.com/http-cr/hpack/fork>)
 2. Create your feature branch (`git checkout -b my-new-feature`)
-3. Run tests (`crystal spec --warnings=all`)
-4. Format code (`crystal tool format`) and run `ameba`
-5. Commit your changes (`git commit -am 'Add some feature'`)
-6. Push to the branch (`git push origin my-new-feature`)
-7. Create a new Pull Request
+3. Make your change, with specs, and run the commands above
+4. Create a new pull request
 
 ## Contributors
 
@@ -159,4 +158,4 @@ ameba
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) file for details.
+MIT License - see [LICENSE](LICENSE) for details.
