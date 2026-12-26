@@ -66,7 +66,8 @@ module Hpack
     # ```
     def initialize(*, max_table_size : Int = INITIAL_TABLE_SIZE, @huffman : Bool = true, sensitive_headers : Enumerable(String) = [] of String)
       @max_table_size = Hpack.table_size(max_table_size)
-      @sensitive_headers = SENSITIVE_HEADERS + sensitive_headers.map(&.downcase).to_set
+      @sensitive_headers = SENSITIVE_HEADERS.dup
+      sensitive_headers.each { |name| @sensitive_headers << name.downcase }
       @table = SearchableDynamicTable.new(INITIAL_TABLE_SIZE)
       update_capacity
     end

@@ -62,7 +62,8 @@ module Hpack
     # Creates a decoder with an empty dynamic table of 4,096 bytes, as HTTP/2
     # prescribes for new connections. Use `#max_table_size=` to change that.
     #
-    # Raises `ArgumentError` if *max_header_list_size* is negative.
+    # Raises `ArgumentError` if *max_header_list_size* is negative or exceeds
+    # `Int64::MAX`.
     def initialize(*, max_header_list_size : Int? = DEFAULT_MAX_HEADER_LIST_SIZE, @validate : Bool = true)
       @table = DynamicTable.new(INITIAL_TABLE_SIZE)
       @max_header_list_size = nil
