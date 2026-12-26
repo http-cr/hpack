@@ -208,11 +208,19 @@ describe Hpack::Encoder do
       encoder.dynamic_table_size.should eq(0)
     end
 
-    it "accepts additional names in any case" do
-      encoder = plain(sensitive_headers: ["X-Api-Key"])
+    it "accepts additional names in any case, including from one-shot iterators" do
+      encoder = plain(sensitive_headers: ["X-Api-Key", "X-Token"].each)
       hex(encoder, HTTP::Headers{"X-Api-Key" => "s"}).should eq("1009782d6170692d6b65790173")
+      hex(encoder, HTTP::Headers{"X-Token" => "t"}).should eq("1007782d746f6b656e0174")
       hex(encoder, [{"cookie", "x"}]).should eq("1f110178")
       Hpack::Encoder::SENSITIVE_HEADERS.includes?("x-api-key").should be_false
+    end
+
+    it "stops indexing a field after its name is added to sensitive_headers" do
+      encoder = plain
+      encoder.encode([{"x-secret", "1"}])
+      encoder.sensitive_headers.add("x-secret")
+      hex(encoder, [{"x-secret", "1"}]).should eq("1f2f0131")
     end
 
     it "isolates each encoder's sensitive header set from the defaults and other encoders" do

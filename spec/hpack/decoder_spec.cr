@@ -274,10 +274,12 @@ describe Hpack::Decoder do
   end
 
   describe "#max_header_list_size" do
-    it "rejects negative limits" do
+    it "rejects negative and out-of-range limits" do
       expect_raises(ArgumentError, "non-negative") { Hpack::Decoder.new(max_header_list_size: -1) }
+      expect_raises(ArgumentError, "exceeds") { Hpack::Decoder.new(max_header_list_size: UInt64::MAX) }
       decoder = Hpack::Decoder.new
       expect_raises(ArgumentError, "non-negative") { decoder.max_header_list_size = -1 }
+      expect_raises(ArgumentError, "exceeds") { decoder.max_header_list_size = UInt64::MAX }
       decoder.max_header_list_size.should eq(65_536)
     end
 

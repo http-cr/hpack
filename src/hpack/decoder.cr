@@ -69,12 +69,13 @@ module Hpack
       self.max_header_list_size = max_header_list_size
     end
 
-    # Sets `#max_header_list_size`. Raises `ArgumentError` if *size* is negative.
+    # Sets `#max_header_list_size`. Raises `ArgumentError` if *size* is negative
+    # or exceeds `Int64::MAX`.
     def max_header_list_size=(size : Int?) : Int64?
       if size
-        value = size.to_i64
-        raise ArgumentError.new("Header list size must be non-negative, got #{size}") if value < 0
-        @max_header_list_size = value
+        raise ArgumentError.new("Header list size must be non-negative, got #{size}") if size < 0
+        raise ArgumentError.new("Header list size exceeds #{Int64::MAX}, got #{size}") if size > Int64::MAX
+        @max_header_list_size = size.to_i64
       else
         @max_header_list_size = nil
       end

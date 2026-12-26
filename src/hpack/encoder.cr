@@ -66,11 +66,7 @@ module Hpack
     # ```
     def initialize(*, max_table_size : Int = INITIAL_TABLE_SIZE, @huffman : Bool = true, sensitive_headers : Enumerable(String) = [] of String)
       @max_table_size = Hpack.table_size(max_table_size)
-      @sensitive_headers = if sensitive_headers.empty?
-                             SENSITIVE_HEADERS.dup
-                           else
-                             SENSITIVE_HEADERS + sensitive_headers.map(&.downcase).to_set
-                           end
+      @sensitive_headers = SENSITIVE_HEADERS + sensitive_headers.map(&.downcase).to_set
       @table = SearchableDynamicTable.new(INITIAL_TABLE_SIZE)
       update_capacity
     end
@@ -191,14 +187,12 @@ module Hpack
     end
 
     private def write_field(io : IO, field : HeaderField) : Nil
-      # Sensitive fields are never in the dynamic table, so a match there makes the
-      # other checks unnecessary.
-      if !field.sensitive? && (index = dynamic_index(@table.position(field)))
+      sensitive = field.sensitive? || @sensitive_headers.includes?(field.name)
+      if !sensitive && (index = dynamic_index(@table.position(field)))
         return write_integer(io, index, 7, 0x80)
       end
 
       static_index = StaticTable.name_index(field.name)
-      sensitive = field.sensitive? || @sensitive_headers.includes?(field.name)
       if !sensitive && static_index && (index = StaticTable.exact_index(static_index, field.value))
         return write_integer(io, index, 7, 0x80)
       end
