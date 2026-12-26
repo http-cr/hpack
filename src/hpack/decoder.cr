@@ -46,7 +46,7 @@ module Hpack
     # Largest accepted header list, counted as the sum of `HeaderField#size`, or
     # `nil` for no limit. This is what HTTP/2 advertises as
     # `SETTINGS_MAX_HEADER_LIST_SIZE`.
-    property max_header_list_size : Int64?
+    getter max_header_list_size : Int64?
 
     # Whether `#decode` raises `MalformedHeaderError` for blocks with an invalid
     # field. If `false`, the caller must check `HeaderField#valid?` itself before
@@ -61,9 +61,23 @@ module Hpack
 
     # Creates a decoder with an empty dynamic table of 4,096 bytes, as HTTP/2
     # prescribes for new connections. Use `#max_table_size=` to change that.
+    #
+    # Raises `ArgumentError` if *max_header_list_size* is negative.
     def initialize(*, max_header_list_size : Int? = DEFAULT_MAX_HEADER_LIST_SIZE, @validate : Bool = true)
-      @max_header_list_size = max_header_list_size.try(&.to_i64)
       @table = DynamicTable.new(INITIAL_TABLE_SIZE)
+      @max_header_list_size = nil
+      self.max_header_list_size = max_header_list_size
+    end
+
+    # Sets `#max_header_list_size`. Raises `ArgumentError` if *size* is negative.
+    def max_header_list_size=(size : Int?) : Int64?
+      if size
+        value = size.to_i64
+        raise ArgumentError.new("Header list size must be non-negative, got #{size}") if value < 0
+        @max_header_list_size = value
+      else
+        @max_header_list_size = nil
+      end
     end
 
     # Bytes used by the dynamic table, counted as the sum of `HeaderField#size`.

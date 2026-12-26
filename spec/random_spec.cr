@@ -23,11 +23,13 @@ describe "random header blocks" do
     end
   end
 
-  # With `-Dpreview_mt` the fibers run in parallel.
   it "round-trip with independent encoders and decoders in many fibers" do
     results = Channel(Exception?).new
+    {% if compare_versions(Crystal::VERSION, "1.19.0") >= 0 %}
+      context = Fiber::ExecutionContext::Parallel.new("hpack", 4)
+    {% end %}
     16.times do |seed|
-      spawn do
+      work = -> do
         headers = RandomHeaders.new(Random.new(seed))
         encoder = Hpack::Encoder.new
         decoder = Hpack::Decoder.new
@@ -38,9 +40,14 @@ describe "random header blocks" do
           Fiber.yield
         end
         results.send(nil)
-      rescue ex
-        results.send(ex)
+    rescue ex
+      results.send(ex)
       end
+      {% if compare_versions(Crystal::VERSION, "1.19.0") >= 0 %}
+        context.spawn(&work)
+      {% else %}
+        spawn(&work)
+      {% end %}
     end
     16.times { results.receive.should be_nil }
   end

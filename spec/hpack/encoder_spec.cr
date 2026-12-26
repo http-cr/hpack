@@ -215,6 +215,19 @@ describe Hpack::Encoder do
       Hpack::Encoder::SENSITIVE_HEADERS.includes?("x-api-key").should be_false
     end
 
+    it "isolates each encoder's sensitive header set from the defaults and other encoders" do
+      first = plain
+      first.sensitive_headers.delete("authorization")
+      first.sensitive_headers.add("x-only-first")
+
+      second = plain
+      Hpack::Encoder::SENSITIVE_HEADERS.includes?("authorization").should be_true
+      second.sensitive_headers.includes?("authorization").should be_true
+      second.sensitive_headers.includes?("x-only-first").should be_false
+      hex(second, [{"authorization", "x"}]).should eq("1f080178")
+      second.dynamic_table_size.should eq(0)
+    end
+
     it "never indexes marked fields, even if the tables contain them" do
       encoder = plain
       encoder.encode([{"x", "1"}])

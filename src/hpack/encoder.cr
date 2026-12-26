@@ -67,7 +67,7 @@ module Hpack
     def initialize(*, max_table_size : Int = INITIAL_TABLE_SIZE, @huffman : Bool = true, sensitive_headers : Enumerable(String) = [] of String)
       @max_table_size = Hpack.table_size(max_table_size)
       @sensitive_headers = if sensitive_headers.empty?
-                             SENSITIVE_HEADERS
+                             SENSITIVE_HEADERS.dup
                            else
                              SENSITIVE_HEADERS + sensitive_headers.map(&.downcase).to_set
                            end

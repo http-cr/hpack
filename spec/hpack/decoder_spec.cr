@@ -274,6 +274,13 @@ describe Hpack::Decoder do
   end
 
   describe "#max_header_list_size" do
+    it "rejects negative limits" do
+      expect_raises(ArgumentError, "non-negative") { Hpack::Decoder.new(max_header_list_size: -1) }
+      decoder = Hpack::Decoder.new
+      expect_raises(ArgumentError, "non-negative") { decoder.max_header_list_size = -1 }
+      decoder.max_header_list_size.should eq(65_536)
+    end
+
     it "accepts lists up to the limit" do
       decoder = Hpack::Decoder.new(max_header_list_size: 68)
       tuples(decoder.decode(indexed_literal("x", "1") + indexed_literal("y", "2"))).size.should eq(2)

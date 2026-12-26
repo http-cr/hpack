@@ -38,6 +38,7 @@ jobs:
       run: crystal spec --warnings=all --error-on-warnings -v
 
     - name: Run specs with multiple threads
+      if: matrix.crystal == '1.10.1'
       run: crystal spec -Dpreview_mt
 
     - name: Generate documentation
