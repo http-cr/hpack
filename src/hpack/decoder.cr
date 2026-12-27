@@ -196,8 +196,12 @@ module Hpack
 
     private def read_literal(reader : BlockReader, prefix_bits : Int32, sensitive : Bool) : HeaderField
       index = reader.read_integer(prefix_bits)
-      name = index == 0 ? reader.read_string : lookup(index).name
-      HeaderField.new(name, reader.read_string, sensitive)
+      if index == 0
+        HeaderField.new(reader.read_string, reader.read_string, sensitive)
+      else
+        referenced = lookup(index)
+        HeaderField.new(referenced.name, reader.read_string, sensitive, valid_name: referenced.valid_name?)
+      end
     end
 
     private def lookup(index : Int64) : HeaderField

@@ -25,8 +25,10 @@ describe "random header blocks" do
 
   it "round-trip with independent encoders and decoders in many fibers" do
     results = Channel(Exception?).new
-    {% if Fiber.has_constant?(:ExecutionContext) && (flag?(:execution_context) || (compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:preview_mt) && !flag?(:without_mt))) %}
-      context = Fiber::ExecutionContext::Parallel.new("hpack", 4)
+    {% if Fiber.has_constant?(:ExecutionContext) %}
+      {% if Fiber::ExecutionContext.has_constant?(:Parallel) && (flag?(:execution_context) || (compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:preview_mt) && !flag?(:without_mt))) %}
+        context = Fiber::ExecutionContext::Parallel.new("hpack", 4)
+      {% end %}
     {% end %}
     16.times do |seed|
       work = -> do
@@ -43,8 +45,12 @@ describe "random header blocks" do
     rescue ex
       results.send(ex)
       end
-      {% if Fiber.has_constant?(:ExecutionContext) && (flag?(:execution_context) || (compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:preview_mt) && !flag?(:without_mt))) %}
-        context.spawn(&work)
+      {% if Fiber.has_constant?(:ExecutionContext) %}
+        {% if Fiber::ExecutionContext.has_constant?(:Parallel) && (flag?(:execution_context) || (compare_versions(Crystal::VERSION, "1.21.0") >= 0 && !flag?(:preview_mt) && !flag?(:without_mt))) %}
+          context.spawn(&work)
+        {% else %}
+          spawn(&work)
+        {% end %}
       {% else %}
         spawn(&work)
       {% end %}

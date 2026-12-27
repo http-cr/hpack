@@ -50,9 +50,18 @@ module Hpack
     # ```
     getter? valid : Bool
 
+    # :nodoc:
+    getter? valid_name : Bool
+
     # Creates a field. Any bytes are accepted; see `#valid?`.
     def initialize(@name : String, @value : String, @sensitive : Bool = false)
-      @valid = HeaderField.valid_name?(@name) && HeaderField.valid_value?(@value)
+      @valid_name = HeaderField.valid_name?(@name)
+      @valid = @valid_name && HeaderField.valid_value?(@value)
+    end
+
+    # :nodoc:
+    def initialize(@name : String, @value : String, @sensitive : Bool, *, @valid_name : Bool)
+      @valid = @valid_name && HeaderField.valid_value?(@value)
     end
 
     # Size of the field as RFC 7541 Section 4.1 and RFC 9113 Section 6.5.2 count
@@ -78,7 +87,7 @@ module Hpack
     # the value, which may be secret.
     def validate! : Nil
       return if valid?
-      if HeaderField.valid_name?(@name)
+      if @valid_name
         raise MalformedHeaderError.new("Invalid value for header #{@name.inspect}")
       end
       raise MalformedHeaderError.new("Invalid header name: #{@name.inspect}")

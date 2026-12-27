@@ -255,6 +255,29 @@ describe Hpack::Decoder do
       decode(decoder, "7e0131").should eq([{"x", "1"}])
     end
 
+    it "reuses cached name validity when referencing a table name" do
+      decoder = Hpack::Decoder.new
+      expect_raises(Hpack::MalformedHeaderError, %(Invalid header name: "Bad-Name")) do
+        decoder.decode(indexed_literal("Bad-Name", "1"))
+      end
+      expect_raises(Hpack::MalformedHeaderError, %(Invalid header name: "Bad-Name")) do
+        decoder.decode("7e0132".hexbytes)
+      end
+      invalid_fields = Hpack::Decoder.new(validate: false)
+      invalid_fields.decode(indexed_literal("Bad-Name", "1"))
+      ref_fields = invalid_fields.decode("7e0132".hexbytes)
+      ref_fields[0].valid?.should be_false
+
+      # Large referenced name repeated many times must stay fast (no O(N*M) rescanning).
+      fast = Hpack::Decoder.new(max_header_list_size: 65_536)
+      fast.decode(Hpack::Encoder.new.encode([{"a" * 4000, "v"}]))
+      repeated = Bytes.new(16_384) { |i| i.even? ? 0x7e_u8 : 0x00_u8 }
+      elapsed = Time.measure do
+        expect_raises(Hpack::HeaderListTooLargeError) { fast.decode(repeated) }
+      end
+      elapsed.should be < 50.milliseconds
+    end
+
     it "does not hide a compression error later in the block" do
       expect_raises(Hpack::DecodingError, "Invalid index: 0") do
         Hpack::Decoder.new.decode(indexed_literal("X", "1") + Bytes[0x80])
