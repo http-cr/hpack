@@ -24,7 +24,7 @@ jobs:
         crystal: [ '1.10.1', latest ]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install Crystal
       uses: crystal-lang/install-crystal@v1
@@ -48,7 +48,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install Crystal
       uses: crystal-lang/install-crystal@v1
@@ -65,7 +65,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install Crystal
       uses: crystal-lang/install-crystal@v1
@@ -90,7 +90,7 @@ jobs:
       HPACK_TEST_CASE_COMMIT: 8a1406e7d14bfcb6c046021f13cc15cfb162726d
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install Crystal
       uses: crystal-lang/install-crystal@v1
@@ -98,7 +98,7 @@ jobs:
         crystal: latest
 
     - name: Install Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: '3.13'
 
@@ -134,7 +134,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Install Crystal
       uses: crystal-lang/install-crystal@v1
